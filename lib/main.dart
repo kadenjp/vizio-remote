@@ -34,11 +34,15 @@ class Keys {
   static const menu = K(4, 8);
   static const home = K(4, 3);
   static const info = K(4, 6);
+  static const cc = K(4, 4);
+  static const pic = K(6, 0);
   static const exit = K(9, 0);
   static const play = K(2, 3);
   static const pause = K(2, 2);
   static const rewind = K(2, 1);
   static const fastForward = K(2, 0);
+  static const dash = K(0, 45);
+  static K digit(int n) => K(0, 48 + n);
 }
 
 class VizioClient {
@@ -120,11 +124,15 @@ class VizioClient {
     return _ok(r);
   }
 
-  Future<bool> launchApp(int nameSpace, String appId) async {
+  Future<bool> launchApp(int nameSpace, String appId, {String? msg}) async {
     final r = await _put(
         '/app/launch',
         {
-          'VALUE': {'NAME_SPACE': nameSpace, 'APP_ID': appId, 'MESSAGE': null}
+          'VALUE': {
+            'NAME_SPACE': nameSpace,
+            'APP_ID': appId,
+            'MESSAGE': msg ?? 'None'
+          }
         },
         auth: true);
     return _ok(r);
@@ -132,39 +140,210 @@ class VizioClient {
 }
 
 // ---------------------------------------------------------------------------
+// Automatic TV discovery
+// ---------------------------------------------------------------------------
+
+class FoundTv {
+  final String ip;
+  final String name;
+  const FoundTv(this.ip, this.name);
+}
+
+Future<bool> _portOpen(String ip, int port) async {
+  try {
+    final s = await Socket.connect(ip, port,
+        timeout: const Duration(milliseconds: 700));
+    s.destroy();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<bool> _isVizio(String ip) async =>
+    (await _portOpen(ip, 7345)) || (await _portOpen(ip, 9000));
+
+Future<String?> _friendlyName(String url) async {
+  final c = HttpClient();
+  c.connectionTimeout = const Duration(seconds: 2);
+  try {
+    final req = await c.getUrl(Uri.parse(url));
+    final res = await req.close().timeout(const Duration(seconds: 3));
+    final body = await res.transform(utf8.decoder).join();
+    final m = RegExp(r'<friendlyName>([^<]*)</friendlyName>').firstMatch(body);
+    return m?.group(1);
+  } catch (_) {
+    return null;
+  } finally {
+    c.close(force: true);
+  }
+}
+
+/// SSDP search for cast/DIAL devices. Returns ip -> description URL.
+Future<Map<String, String>> _ssdpSearch() async {
+  final found = <String, String>{};
+  RawDatagramSocket? sock;
+  try {
+    final s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    sock = s;
+    final sub = s.listen((event) {
+      if (event == RawSocketEvent.read) {
+        final d = s.receive();
+        if (d == null) return;
+        final text = utf8.decode(d.data, allowMalformed: true);
+        final loc = RegExp(r'^location:\s*(.+)$',
+                caseSensitive: false, multiLine: true)
+            .firstMatch(text)
+            ?.group(1)
+            ?.trim();
+        found[d.address.address] = loc ?? '';
+      }
+    });
+    const msg = 'M-SEARCH * HTTP/1.1\r\n'
+        'HOST: 239.255.255.250:1900\r\n'
+        'MAN: "ssdp:discover"\r\n'
+        'MX: 2\r\n'
+        'ST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n';
+    final data = utf8.encode(msg);
+    final dest = InternetAddress('239.255.255.250');
+    s.send(data, dest, 1900);
+    await Future.delayed(const Duration(milliseconds: 500));
+    s.send(data, dest, 1900);
+    await Future.delayed(const Duration(seconds: 3));
+    await sub.cancel();
+  } catch (_) {
+    // ignore; we fall back to a subnet scan
+  } finally {
+    sock?.close();
+  }
+  return found;
+}
+
+/// Fallback: probe every address on the phone's Wi-Fi /24 for the Vizio API.
+Future<List<String>> _subnetSweep() async {
+  final out = <String>[];
+  final bases = <String>{};
+  try {
+    final ifaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+    for (final i in ifaces) {
+      if (!i.name.toLowerCase().startsWith('wlan')) continue;
+      for (final a in i.addresses) {
+        final p = a.address.split('.');
+        if (p.length == 4) bases.add('${p[0]}.${p[1]}.${p[2]}');
+      }
+    }
+  } catch (_) {}
+  for (final base in bases) {
+    for (var start = 1; start <= 254; start += 64) {
+      final end = (start + 63) > 254 ? 254 : start + 63;
+      final futures = <Future<void>>[];
+      for (var h = start; h <= end; h++) {
+        final ip = '$base.$h';
+        futures.add(() async {
+          if (await _isVizio(ip)) out.add(ip);
+        }());
+      }
+      await Future.wait(futures);
+    }
+  }
+  return out;
+}
+
+Future<List<FoundTv>> discoverTvs() async {
+  final tvs = <FoundTv>[];
+  final ssdp = await _ssdpSearch();
+  for (final e in ssdp.entries) {
+    if (await _isVizio(e.key)) {
+      final name = e.value.isEmpty ? null : await _friendlyName(e.value);
+      tvs.add(FoundTv(e.key, name ?? 'Vizio TV'));
+    }
+  }
+  if (tvs.isEmpty) {
+    for (final ip in await _subnetSweep()) {
+      final name = await _friendlyName('http://$ip:8008/ssdp/device-desc.xml');
+      tvs.add(FoundTv(ip, name ?? 'Vizio TV'));
+    }
+  }
+  return tvs;
+}
+
+// ---------------------------------------------------------------------------
 // Shortcut catalog (edit this list to add more)
 // ---------------------------------------------------------------------------
 
+const _grayBg = Color(0xFF2E2E2E);
+
 class Shortcut {
   final String id;
-  final String label;
+  final String label; // shown in the editor
   final IconData icon;
+  final String pill; // text on the remote button
+  final Color bg;
+  final Color fg;
   final K? key;
   final int? ns;
   final String? appId;
-  const Shortcut(this.id, this.label, this.icon, {this.key, this.ns, this.appId});
+  final String? msg;
+  final int? altNs; // second namespace to try if the first is rejected
+  const Shortcut(this.id, this.label, this.icon, this.pill, this.bg, this.fg,
+      {this.key, this.ns, this.appId, this.msg, this.altNs});
   bool get isApp => appId != null;
 }
 
 const catalog = <Shortcut>[
-  Shortcut('netflix', 'Netflix', Icons.movie, ns: 3, appId: '1'),
-  Shortcut('youtube', 'YouTube', Icons.smart_display, ns: 5, appId: '1'),
-  Shortcut('prime', 'Prime Video', Icons.video_library, ns: 4, appId: '4'),
-  Shortcut('hulu', 'Hulu', Icons.live_tv, ns: 4, appId: '3'),
-  Shortcut('disney', 'Disney+', Icons.stars, ns: 4, appId: '75'),
-  Shortcut('smartcast', 'SmartCast Home', Icons.cast, key: Keys.home),
-  Shortcut('input', 'Input', Icons.input, key: Keys.input),
-  Shortcut('menu', 'Menu', Icons.menu, key: Keys.menu),
-  Shortcut('info', 'Info', Icons.info_outline, key: Keys.info),
-  Shortcut('exit', 'Exit', Icons.close, key: Keys.exit),
-  Shortcut('chprev', 'Last Channel', Icons.history, key: Keys.chPrev),
-  Shortcut('play', 'Play', Icons.play_arrow, key: Keys.play),
-  Shortcut('pause', 'Pause', Icons.pause, key: Keys.pause),
-  Shortcut('rewind', 'Rewind', Icons.fast_rewind, key: Keys.rewind),
-  Shortcut('ff', 'Fast Forward', Icons.fast_forward, key: Keys.fastForward),
+  Shortcut('netflix', 'Netflix', Icons.movie, 'NETFLIX', Color(0xFFFFFFFF),
+      Color(0xFFE50914),
+      ns: 3, appId: '1'),
+  Shortcut('prime', 'Prime Video', Icons.video_library, 'prime video',
+      Color(0xFF1A98FF), Color(0xFFFFFFFF),
+      ns: 4, appId: '4', altNs: 2),
+  Shortcut('disney', 'Disney+', Icons.stars, 'Disney+', Color(0xFF1B3FBF),
+      Color(0xFFFFFFFF),
+      ns: 4, appId: '75'),
+  Shortcut('hulu', 'Hulu', Icons.live_tv, 'hulu', Color(0xFF1CE783),
+      Color(0xFF0B0C0F),
+      ns: 4,
+      appId: '3',
+      msg:
+          'https://viziosmartcast.app.hulu.com/livingroom/viziosmartcast/1/index.html#initialize',
+      altNs: 2),
+  Shortcut('youtube', 'YouTube', Icons.smart_display, 'YouTube',
+      Color(0xFFE62117), Color(0xFFFFFFFF),
+      ns: 5, appId: '1'),
+  Shortcut('vudu', 'Vudu', Icons.local_movies, 'VUDU', Color(0xFF3A8DDE),
+      Color(0xFFFFFFFF),
+      ns: 4,
+      appId: '31',
+      msg: 'https://my.vudu.com/castReceiver/index.html?launch-source=app-icon'),
+  Shortcut('watchfree', 'WatchFree+', Icons.tv, 'WatchFree+', Color(0xFF0E2F33),
+      Color(0xFF5ED6E0),
+      ns: 2, appId: '22'),
+  Shortcut('plex', 'Plex', Icons.dns, 'PLEX', Color(0xFFE5A00D),
+      Color(0xFF111111),
+      ns: 4, appId: '9'),
+  Shortcut('smartcast', 'SmartCast Home', Icons.cast, 'SMARTCAST', _grayBg,
+      Color(0xFFFFFFFF),
+      key: Keys.home),
+  Shortcut('input', 'Input', Icons.input, 'INPUT', _grayBg, Color(0xFFFFFFFF),
+      key: Keys.input),
+  Shortcut('menu', 'Menu', Icons.menu, 'MENU', _grayBg, Color(0xFFFFFFFF),
+      key: Keys.menu),
+  Shortcut('exit', 'Exit', Icons.close, 'EXIT', _grayBg, Color(0xFFFFFFFF),
+      key: Keys.exit),
+  Shortcut('play', 'Play', Icons.play_arrow, 'PLAY', _grayBg,
+      Color(0xFFFFFFFF),
+      key: Keys.play),
+  Shortcut('pause', 'Pause', Icons.pause, 'PAUSE', _grayBg, Color(0xFFFFFFFF),
+      key: Keys.pause),
+  Shortcut('rewind', 'Rewind', Icons.fast_rewind, 'REWIND', _grayBg,
+      Color(0xFFFFFFFF),
+      key: Keys.rewind),
+  Shortcut('ff', 'Fast Forward', Icons.fast_forward, 'FF', _grayBg,
+      Color(0xFFFFFFFF),
+      key: Keys.fastForward),
 ];
 
-const defaultShortcuts = ['netflix', 'youtube', 'prime', 'hulu', 'disney'];
+const defaultShortcuts = ['netflix', 'prime', 'disney', 'hulu', 'youtube', 'vudu'];
 
 Shortcut? shortcutById(String id) {
   for (final s in catalog) {
@@ -189,6 +368,7 @@ class VizioRemoteApp extends StatelessWidget {
         theme: ThemeData(
             colorSchemeSeed: Colors.indigo,
             brightness: Brightness.dark,
+            scaffoldBackgroundColor: Colors.black,
             useMaterial3: true),
         home: const Root(),
       );
@@ -261,7 +441,7 @@ class _RootState extends State<Root> {
 }
 
 // ---------------------------------------------------------------------------
-// Setup / pairing
+// Setup: auto-discovery + pairing
 // ---------------------------------------------------------------------------
 
 class SetupPage extends StatefulWidget {
@@ -274,10 +454,19 @@ class SetupPage extends StatefulWidget {
 class _SetupPageState extends State<SetupPage> {
   final _host = TextEditingController();
   final _pin = TextEditingController();
+  List<FoundTv> _found = [];
+  bool _scanning = false;
+  bool _scanned = false;
   VizioClient? _client;
   int? _reqToken;
   bool _busy = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _scan();
+  }
 
   @override
   void dispose() {
@@ -286,8 +475,25 @@ class _SetupPageState extends State<SetupPage> {
     super.dispose();
   }
 
-  Future<void> _start() async {
-    final host = _host.text.trim();
+  Future<void> _scan() async {
+    setState(() {
+      _scanning = true;
+      _found = [];
+      _error = null;
+    });
+    List<FoundTv> r = [];
+    try {
+      r = await discoverTvs();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _found = r;
+      _scanning = false;
+      _scanned = true;
+    });
+  }
+
+  Future<void> _start(String host) async {
     if (host.isEmpty) return;
     setState(() {
       _busy = true;
@@ -305,7 +511,7 @@ class _SetupPageState extends State<SetupPage> {
     } catch (_) {
       if (mounted) {
         setState(() => _error =
-            "Couldn't reach the TV at $host. Check the IP address and that your phone is on the same Wi-Fi.");
+            "Couldn't reach the TV at $host. Make sure it's on and your phone is on the same Wi-Fi.");
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -343,18 +549,51 @@ class _SetupPageState extends State<SetupPage> {
           children: [
             if (!pairing) ...[
               const Text(
-                  "Enter your TV's IP address (TV menu > Network > Connection Details, or your router's device list). Your phone must be on the same Wi-Fi."),
+                  'Turn your TV on and make sure your phone is on the same Wi-Fi.'),
               const SizedBox(height: 16),
-              TextField(
-                controller: _host,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                    labelText: 'TV IP address', hintText: '192.168.1.50'),
+              if (_scanning)
+                const Row(children: [
+                  SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2)),
+                  SizedBox(width: 12),
+                  Text('Looking for Vizio TVs...'),
+                ]),
+              for (final tv in _found)
+                Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.tv),
+                    title: Text(tv.name),
+                    subtitle: Text(tv.ip),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: _busy ? null : () => _start(tv.ip),
+                  ),
+                ),
+              if (_scanned && _found.isEmpty)
+                const Text('No TVs found. Try again, or enter the IP address below.'),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                  onPressed: _scanning || _busy ? null : _scan,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Scan again')),
+              const SizedBox(height: 8),
+              ExpansionTile(
+                title: const Text('Enter IP address manually'),
+                children: [
+                  TextField(
+                    controller: _host,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                        labelText: 'TV IP address', hintText: '192.168.1.50'),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                      onPressed: _busy ? null : () => _start(_host.text.trim()),
+                      child: const Text('Show PIN on TV')),
+                  const SizedBox(height: 12),
+                ],
               ),
-              const SizedBox(height: 16),
-              FilledButton(
-                  onPressed: _busy ? null : _start,
-                  child: const Text('Show PIN on TV')),
             ] else ...[
               const Text('Type the PIN now showing on your TV screen.'),
               const SizedBox(height: 16),
@@ -394,27 +633,40 @@ class _SetupPageState extends State<SetupPage> {
 }
 
 // ---------------------------------------------------------------------------
-// Remote
+// Remote widgets
 // ---------------------------------------------------------------------------
 
+const _btnBg = Color(0xFF262626);
+const _btnBorder = Color(0xFF3C3C3C);
+
+Widget _txt(String s, {double size = 12, Color color = Colors.white}) => Text(
+      s,
+      textAlign: TextAlign.center,
+      style: TextStyle(fontSize: size, fontWeight: FontWeight.w800, color: color),
+    );
+
 class RBtn extends StatefulWidget {
-  final IconData? icon;
-  final String? label;
+  final Widget child;
   final VoidCallback onFire;
   final bool repeat;
-  final double width;
-  final double height;
-  final Color? color;
+  final double? width;
+  final double? height;
+  final Color bg;
+  final Color? border;
+  final double borderWidth;
+  final bool circle;
 
   const RBtn({
     super.key,
-    this.icon,
-    this.label,
+    required this.child,
     required this.onFire,
     this.repeat = false,
-    this.width = 64,
-    this.height = 56,
-    this.color,
+    this.width,
+    this.height,
+    this.bg = _btnBg,
+    this.border = _btnBorder,
+    this.borderWidth = 1.5,
+    this.circle = false,
   });
 
   @override
@@ -423,6 +675,7 @@ class RBtn extends StatefulWidget {
 
 class _RBtnState extends State<RBtn> {
   Timer? _timer;
+  bool _down = false;
 
   void _stop() {
     _timer?.cancel();
@@ -437,8 +690,10 @@ class _RBtnState extends State<RBtn> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     return GestureDetector(
+      onTapDown: (_) => setState(() => _down = true),
+      onTapUp: (_) => setState(() => _down = false),
+      onTapCancel: () => setState(() => _down = false),
       onTap: () {
         HapticFeedback.lightImpact();
         widget.onFire();
@@ -451,27 +706,143 @@ class _RBtnState extends State<RBtn> {
                   const Duration(milliseconds: 220), (_) => widget.onFire());
             }
           : null,
-      onLongPressEnd: (_) => _stop(),
-      onLongPressCancel: _stop,
-      child: Container(
-        width: widget.width,
-        height: widget.height,
-        decoration: BoxDecoration(
-          color: widget.color ?? cs.secondaryContainer,
-          borderRadius: BorderRadius.circular(18),
-        ),
-        child: Center(
-          child: widget.icon != null
-              ? Icon(widget.icon, color: cs.onSecondaryContainer)
-              : Text(widget.label ?? '',
-                  style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: cs.onSecondaryContainer)),
+      onLongPressEnd: (_) {
+        _stop();
+        setState(() => _down = false);
+      },
+      onLongPressCancel: () {
+        _stop();
+        setState(() => _down = false);
+      },
+      child: Opacity(
+        opacity: _down ? 0.6 : 1,
+        child: Container(
+          width: widget.width,
+          height: widget.height,
+          decoration: BoxDecoration(
+            color: widget.bg,
+            shape: widget.circle ? BoxShape.circle : BoxShape.rectangle,
+            borderRadius: widget.circle ? null : BorderRadius.circular(999),
+            border: widget.border == null
+                ? null
+                : Border.all(color: widget.border!, width: widget.borderWidth),
+          ),
+          alignment: Alignment.center,
+          child: widget.child,
         ),
       ),
     );
   }
 }
+
+class DPad extends StatefulWidget {
+  final void Function(K) onKey;
+  const DPad({super.key, required this.onKey});
+  @override
+  State<DPad> createState() => _DPadState();
+}
+
+class _DPadState extends State<DPad> {
+  static const double _size = 270;
+  Timer? _timer;
+  K? _k;
+
+  K _hit(Offset p) {
+    final d = p - const Offset(_size / 2, _size / 2);
+    if (d.distance < 46) return Keys.ok;
+    if (d.dx.abs() > d.dy.abs()) return d.dx > 0 ? Keys.right : Keys.left;
+    return d.dy > 0 ? Keys.down : Keys.up;
+  }
+
+  bool _isOk(K k) => k.set == Keys.ok.set && k.code == Keys.ok.code;
+
+  void _stop() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  @override
+  void dispose() {
+    _stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const faint = Color(0x33FFFFFF);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (d) => _k = _hit(d.localPosition),
+      onTap: () {
+        final k = _k;
+        if (k != null) {
+          HapticFeedback.lightImpact();
+          widget.onKey(k);
+        }
+      },
+      onLongPressStart: (d) {
+        final k = _hit(d.localPosition);
+        HapticFeedback.mediumImpact();
+        widget.onKey(k);
+        if (!_isOk(k)) {
+          _timer = Timer.periodic(
+              const Duration(milliseconds: 220), (_) => widget.onKey(k));
+        }
+      },
+      onLongPressEnd: (_) => _stop(),
+      onLongPressCancel: _stop,
+      child: Container(
+        width: _size,
+        height: _size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: const Color(0xFF1E1E1E),
+          border: Border.all(color: _btnBorder, width: 1.5),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            const Align(
+                alignment: Alignment.topCenter,
+                child: Padding(
+                    padding: EdgeInsets.only(top: 14),
+                    child: Icon(Icons.keyboard_arrow_up, color: faint))),
+            const Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                    padding: EdgeInsets.only(bottom: 14),
+                    child: Icon(Icons.keyboard_arrow_down, color: faint))),
+            const Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                    padding: EdgeInsets.only(left: 14),
+                    child: Icon(Icons.keyboard_arrow_left, color: faint))),
+            const Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                    padding: EdgeInsets.only(right: 14),
+                    child: Icon(Icons.keyboard_arrow_right, color: faint))),
+            Container(
+              width: 92,
+              height: 92,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: const Color(0xFF2A2A2A),
+                border: Border.all(color: _btnBorder, width: 1.5),
+              ),
+              alignment: Alignment.center,
+              child: _txt('OK', size: 16),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Remote page (layout follows the Vizio XRT140 remote)
+// ---------------------------------------------------------------------------
 
 class RemotePage extends StatelessWidget {
   final VizioClient client;
@@ -508,55 +879,84 @@ class RemotePage extends StatelessWidget {
 
   VoidCallback _key(BuildContext c, K k) => () => _run(c, () => client.key(k));
 
-  Widget _rocker(BuildContext c, String label, K up, K down) {
-    return Column(
-      children: [
-        RBtn(icon: Icons.add, onFire: _key(c, up), repeat: true, width: 76, height: 64),
-        Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text(label, style: const TextStyle(fontWeight: FontWeight.bold))),
-        RBtn(icon: Icons.remove, onFire: _key(c, down), repeat: true, width: 76, height: 64),
-      ],
+  Future<bool> _fireShortcut(Shortcut s) async {
+    if (!s.isApp) return client.key(s.key!);
+    final ok = await client.launchApp(s.ns!, s.appId!, msg: s.msg);
+    if (ok || s.altNs == null) return ok;
+    return client.launchApp(s.altNs!, s.appId!);
+  }
+
+  Widget _round(BuildContext c, Widget child, K k, {double size = 56, bool ring = false}) {
+    return RBtn(
+      circle: true,
+      width: size,
+      height: size,
+      border: ring ? Colors.white : _btnBorder,
+      borderWidth: ring ? 2.5 : 1.5,
+      onFire: _key(c, k),
+      child: child,
     );
   }
 
+  Widget _rocker(BuildContext c, String label, K up, K down) {
+    return Container(
+      width: 64,
+      height: 150,
+      decoration: BoxDecoration(
+        color: _btnBg,
+        borderRadius: BorderRadius.circular(32),
+        border: Border.all(color: _btnBorder, width: 1.5),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          RBtn(
+              width: 64,
+              height: 52,
+              bg: Colors.transparent,
+              border: null,
+              repeat: true,
+              onFire: _key(c, up),
+              child: const Icon(Icons.add, color: Colors.white)),
+          _txt(label, size: 11),
+          RBtn(
+              width: 64,
+              height: 52,
+              bg: Colors.transparent,
+              border: null,
+              repeat: true,
+              onFire: _key(c, down),
+              child: const Icon(Icons.remove, color: Colors.white)),
+        ],
+      ),
+    );
+  }
+
+  Widget _numKey(BuildContext c, Widget child, K k) =>
+      RBtn(height: 38, onFire: _key(c, k), child: child);
+
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    const gap = SizedBox(height: 20);
-
-    final chips = <Widget>[
+    final shown = <Shortcut>[
       for (final id in shortcuts)
-        if (shortcutById(id) != null)
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: ActionChip(
-              avatar: Icon(shortcutById(id)!.icon, size: 18),
-              label: Text(shortcutById(id)!.label),
-              onPressed: () {
-                final s = shortcutById(id)!;
-                HapticFeedback.lightImpact();
-                _run(context, () =>
-                    s.isApp ? client.launchApp(s.ns!, s.appId!) : client.key(s.key!));
-              },
-            ),
-          ),
-      ActionChip(
-        avatar: const Icon(Icons.edit, size: 18),
-        label: const Text('Edit'),
-        onPressed: () async {
-          final res = await Navigator.push<List<String>>(
-              context,
-              MaterialPageRoute(
-                  builder: (_) => ShortcutEditor(current: shortcuts)));
-          if (res != null) onShortcutsChanged(res);
-        },
-      ),
+        if (shortcutById(id) != null) shortcutById(id)!,
     ];
+    final watchFree = shortcutById('watchfree')!;
+
+    Widget numRow(List<Widget> kids) => Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Row(children: [
+            for (var i = 0; i < kids.length; i++) ...[
+              if (i > 0) const SizedBox(width: 12),
+              Expanded(child: kids[i]),
+            ],
+          ]),
+        );
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(client.host),
+        backgroundColor: Colors.black,
+        title: Text(client.host, style: const TextStyle(fontSize: 14)),
         actions: [
           PopupMenuButton<String>(
             onSelected: (v) {
@@ -569,86 +969,152 @@ class RemotePage extends StatelessWidget {
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            children: [
-              SizedBox(
-                height: 48,
-                child: ListView(scrollDirection: Axis.horizontal, children: chips),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 400),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+              child: Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF121212),
+                  borderRadius: BorderRadius.circular(36),
+                  border: Border.all(color: const Color(0xFF2A2A2A)),
+                ),
+                child: Column(
+                  children: [
+                    // INPUT + power
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        RBtn(
+                            width: 84,
+                            height: 40,
+                            onFire: _key(context, Keys.input),
+                            child: _txt('INPUT', size: 13)),
+                        _round(context,
+                            const Icon(Icons.power_settings_new, color: Colors.white),
+                            Keys.power,
+                            size: 46),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+
+                    // Customizable shortcut buttons (3 per row)
+                    GridView.count(
+                      crossAxisCount: 3,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      mainAxisSpacing: 12,
+                      crossAxisSpacing: 12,
+                      childAspectRatio: 2.3,
+                      children: [
+                        for (final s in shown)
+                          RBtn(
+                            bg: s.bg,
+                            border: null,
+                            onFire: () => _run(context, () => _fireShortcut(s)),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: _txt(s.pill, size: 14, color: s.fg)),
+                            ),
+                          ),
+                      ],
+                    ),
+                    TextButton.icon(
+                      onPressed: () async {
+                        final res = await Navigator.push<List<String>>(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => ShortcutEditor(current: shortcuts)));
+                        if (res != null) onShortcutsChanged(res);
+                      },
+                      icon: const Icon(Icons.edit, size: 16),
+                      label: const Text('Edit shortcuts'),
+                    ),
+                    const SizedBox(height: 4),
+
+                    // Settings / Watch Free+ / Info
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _round(context, const Icon(Icons.settings, color: Colors.white),
+                            Keys.menu),
+                        RBtn(
+                          circle: true,
+                          width: 66,
+                          height: 66,
+                          border: const Color(0xFF5ED6E0),
+                          borderWidth: 2.5,
+                          onFire: () => _run(context, () => _fireShortcut(watchFree)),
+                          child: _txt('Watch\nFree+', size: 11),
+                        ),
+                        _round(context, _txt('INFO'), Keys.info),
+                      ],
+                    ),
+                    const SizedBox(height: 22),
+
+                    // D-pad
+                    DPad(onKey: (k) => _run(context, () => client.key(k))),
+                    const SizedBox(height: 22),
+
+                    // Back / Home / CC
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _round(context, _txt('BACK', size: 11), Keys.back),
+                        _round(context,
+                            const Icon(Icons.home, color: Colors.white, size: 30),
+                            Keys.home,
+                            size: 66,
+                            ring: true),
+                        _round(context, _txt('CC'), Keys.cc),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
+
+                    // VOL / PREV + mute / CH
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _rocker(context, 'VOL', Keys.volUp, Keys.volDown),
+                        Column(
+                          children: [
+                            _round(context, _txt('PREV', size: 11), Keys.chPrev),
+                            const SizedBox(height: 22),
+                            _round(context,
+                                const Icon(Icons.volume_off, color: Colors.white),
+                                Keys.mute),
+                          ],
+                        ),
+                        _rocker(context, 'CH', Keys.chUp, Keys.chDown),
+                      ],
+                    ),
+                    const SizedBox(height: 22),
+
+                    // Number pad
+                    numRow([for (var n = 1; n <= 3; n++) _numKey(context, _txt('$n', size: 14), Keys.digit(n))]),
+                    numRow([for (var n = 4; n <= 6; n++) _numKey(context, _txt('$n', size: 14), Keys.digit(n))]),
+                    numRow([for (var n = 7; n <= 9; n++) _numKey(context, _txt('$n', size: 14), Keys.digit(n))]),
+                    numRow([
+                      _numKey(context, _txt('PIC', size: 12), Keys.pic),
+                      _numKey(context, _txt('0', size: 14), Keys.digit(0)),
+                      _numKey(context, _txt('-', size: 16), Keys.dash),
+                    ]),
+                    const SizedBox(height: 10),
+                    const Text('VIZIO',
+                        style: TextStyle(
+                            color: Color(0xFF444444),
+                            fontSize: 20,
+                            letterSpacing: 6,
+                            fontWeight: FontWeight.w300)),
+                  ],
+                ),
               ),
-              gap,
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  RBtn(
-                      icon: Icons.power_settings_new,
-                      onFire: _key(context, Keys.power),
-                      color: cs.errorContainer,
-                      width: 88),
-                  RBtn(icon: Icons.volume_off, onFire: _key(context, Keys.mute), width: 88),
-                  RBtn(icon: Icons.input, onFire: _key(context, Keys.input), width: 88),
-                ],
-              ),
-              gap,
-              RBtn(icon: Icons.keyboard_arrow_up, onFire: _key(context, Keys.up), width: 84, height: 64),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  RBtn(icon: Icons.keyboard_arrow_left, onFire: _key(context, Keys.left), width: 84, height: 64),
-                  const SizedBox(width: 8),
-                  RBtn(
-                      label: 'OK',
-                      onFire: _key(context, Keys.ok),
-                      color: cs.primaryContainer,
-                      width: 84,
-                      height: 64),
-                  const SizedBox(width: 8),
-                  RBtn(icon: Icons.keyboard_arrow_right, onFire: _key(context, Keys.right), width: 84, height: 64),
-                ],
-              ),
-              const SizedBox(height: 8),
-              RBtn(icon: Icons.keyboard_arrow_down, onFire: _key(context, Keys.down), width: 84, height: 64),
-              gap,
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  RBtn(icon: Icons.arrow_back, onFire: _key(context, Keys.back), width: 88),
-                  RBtn(icon: Icons.home, onFire: _key(context, Keys.home), width: 88),
-                  RBtn(icon: Icons.menu, onFire: _key(context, Keys.menu), width: 88),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  RBtn(label: 'INFO', onFire: _key(context, Keys.info), width: 88),
-                  RBtn(label: 'EXIT', onFire: _key(context, Keys.exit), width: 88),
-                  RBtn(label: 'LAST', onFire: _key(context, Keys.chPrev), width: 88),
-                ],
-              ),
-              gap,
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  RBtn(icon: Icons.fast_rewind, onFire: _key(context, Keys.rewind), width: 68),
-                  RBtn(icon: Icons.play_arrow, onFire: _key(context, Keys.play), width: 68),
-                  RBtn(icon: Icons.pause, onFire: _key(context, Keys.pause), width: 68),
-                  RBtn(icon: Icons.fast_forward, onFire: _key(context, Keys.fastForward), width: 68),
-                ],
-              ),
-              gap,
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _rocker(context, 'VOL', Keys.volUp, Keys.volDown),
-                  _rocker(context, 'CH', Keys.chUp, Keys.chDown),
-                ],
-              ),
-              const SizedBox(height: 24),
-            ],
+            ),
           ),
         ),
       ),
