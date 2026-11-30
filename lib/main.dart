@@ -53,9 +53,9 @@ class VizioClient {
 
   Future<Map<String, dynamic>> _put(String path, Map body,
       {bool auth = false}) async {
-    final client = HttpClient()
-      ..badCertificateCallback = (cert, h, p) => true // TV uses self-signed cert
-      ..connectionTimeout = const Duration(seconds: 4);
+    final client = HttpClient();
+    client.badCertificateCallback = (cert, h, p) => true; // TV uses self-signed cert
+    client.connectionTimeout = const Duration(seconds: 4);
     try {
       final req = await client.putUrl(Uri.parse('https://$host:$port$path'));
       req.headers.contentType = ContentType.json;
